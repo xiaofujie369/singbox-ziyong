@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/go-acme/lego/v4/certcrypto"
@@ -183,7 +184,16 @@ func obtainCert(c CertConf) (time.Time, error) {
 
 // issueNow tries ACME and falls back to self-signed so TLS inbounds keep working.
 // Caller must NOT hold stMu (it is slow); it updates st itself.
+var (
+	issueMu sync.Mutex
+	serving bool // true inside `sbnode serve`; setup must not start sing-box itself
+)
+
 func issueNow() error {
+	if !issueMu.TryLock() {
+		return errors.New("已有证书申请在进行中")
+	}
+	defer issueMu.Unlock()
 	stMu.Lock()
 	c := st.Cert
 	stMu.Unlock()
@@ -193,6 +203,9 @@ func issueNow() error {
 	na, err := obtainCert(c)
 	stMu.Lock()
 	defer stMu.Unlock()
+	if st.Cert.Identifier != c.Identifier || st.Cert.Mode != "acme" {
+		return errors.New("证书设置已变更，丢弃本次结果") // settings changed while we were waiting
+	}
 	st.Cert.LastTry = time.Now()
 	if err != nil {
 		st.Cert.LastError = err.Error()
@@ -205,7 +218,9 @@ func issueNow() error {
 	st.Cert.Issued, st.Cert.NotAfter, st.Cert.LastError = true, na, ""
 	saveState(st)
 	core.log("[sbnode] 证书已签发，有效期至 " + na.Format("2006-01-02 15:04"))
-	core.Apply(st)
+	if serving {
+		core.Apply(st)
+	}
 	return nil
 }
 
@@ -215,6 +230,14 @@ func certLoop() {
 		stMu.Lock()
 		c := st.Cert
 		stMu.Unlock()
+		if c.Mode == "acme" && c.Issued && time.Now().After(c.NotAfter) {
+			// expired: stop redirecting to HTTPS / exporting it as trusted until renewed
+			stMu.Lock()
+			st.Cert.Issued = false
+			saveState(st)
+			stMu.Unlock()
+			c.Issued = false
+		}
 		if c.Mode == "acme" {
 			due := !c.Issued
 			if c.Issued {

@@ -66,22 +66,35 @@ func clientIP(r *http.Request) string {
 	return h
 }
 
-func tooMany(ip string) bool {
+// reserveAttempt counts this login attempt up front (so parallel requests
+// cannot slip past the limit); a successful login clears the record.
+func reserveAttempt(ip string) bool {
 	failMu.Lock()
 	defer failMu.Unlock()
+	if len(fails) > 10000 {
+		for k, v := range fails {
+			if len(v) == 0 || time.Since(v[len(v)-1]) > 15*time.Minute {
+				delete(fails, k)
+			}
+		}
+	}
 	var keep []time.Time
 	for _, t := range fails[ip] {
 		if time.Since(t) < 15*time.Minute {
 			keep = append(keep, t)
 		}
 	}
-	fails[ip] = keep
-	return len(keep) >= 5
+	if len(keep) >= 5 {
+		fails[ip] = keep
+		return false
+	}
+	fails[ip] = append(keep, time.Now())
+	return true
 }
 
-func addFail(ip string) {
+func clearAttempts(ip string) {
 	failMu.Lock()
-	fails[ip] = append(fails[ip], time.Now())
+	delete(fails, ip)
 	failMu.Unlock()
 }
 
@@ -97,26 +110,60 @@ func fail(w http.ResponseWriter, err error) {
 	writeJSON(w, 400, M{"error": err.Error()})
 }
 
+// network reports which transports an inbound listens on.
 func network(proto string) string {
-	if proto == "hysteria2" || proto == "tuic" {
+	switch proto {
+	case "hysteria2", "tuic":
 		return "udp"
+	case "shadowsocks":
+		return "tcp+udp"
 	}
 	return "tcp"
+}
+
+func netOverlap(a, b string) bool {
+	return strings.Contains(a, "tcp") && strings.Contains(b, "tcp") || strings.Contains(a, "udp") && strings.Contains(b, "udp")
+}
+
+func openPorts(port int, nw string) {
+	for _, p := range strings.Split(nw, "+") {
+		openPort(port, p)
+	}
+}
+
+var hostRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
+
+func cleanName(n string) string {
+	n = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == 0x2028 || r == 0x2029 {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(n))
+	if rs := []rune(n); len(rs) > 40 {
+		n = string(rs[:40])
+	}
+	return n
 }
 
 var pathRe = regexp.MustCompile(`^[A-Za-z0-9_\-./]{1,64}$`)
 
 // normalize fills defaults and validates an inbound in place.
 func normalize(s *State, in *Inbound) error {
-	in.Name = strings.TrimSpace(in.Name)
+	in.Name = cleanName(in.Name)
 	if in.Port < 1 || in.Port > 65535 {
 		return errors.New("端口必须在 1-65535 之间")
 	}
-	if network(in.Protocol) == "tcp" && in.Port == s.Panel.Port {
+	nw := network(in.Protocol)
+	if strings.Contains(nw, "tcp") && in.Port == s.Panel.Port {
 		return errors.New("端口和面板端口冲突")
 	}
+	if s.Cert.Mode == "acme" && strings.Contains(nw, "tcp") &&
+		(s.Cert.Challenge == "http" && in.Port == 80 || s.Cert.Challenge == "tls" && in.Port == 443) {
+		return fmt.Errorf("TCP %d 端口要留给证书自动续期验证，请换一个端口，或在证书页改用其它验证方式", in.Port)
+	}
 	for _, o := range s.Inbounds {
-		if o.ID != in.ID && o.Port == in.Port && network(o.Protocol) == network(in.Protocol) {
+		if o.ID != in.ID && o.Port == in.Port && netOverlap(network(o.Protocol), nw) {
 			return fmt.Errorf("端口 %d 已被 %s 使用", in.Port, linkName(s, o))
 		}
 	}
@@ -131,9 +178,13 @@ func normalize(s *State, in *Inbound) error {
 		if !ok {
 			return fmt.Errorf("%s 不支持传输方式 %s", in.Protocol, in.Transport)
 		}
+		in.Path = strings.TrimSpace(in.Path)
+		if in.Transport == "grpc" {
+			in.Path = strings.Trim(in.Path, "/")
+		}
 		switch in.Transport {
 		case "ws", "httpupgrade":
-			if in.Path == "" {
+			if in.Path == "" || in.Path == "/" {
 				in.Path = "/" + randAlnum(8)
 			}
 			if !strings.HasPrefix(in.Path, "/") {
@@ -143,7 +194,6 @@ func normalize(s *State, in *Inbound) error {
 			if in.Path == "" {
 				in.Path = randAlnum(8)
 			}
-			in.Path = strings.TrimPrefix(in.Path, "/")
 		default:
 			in.Path = ""
 		}
@@ -232,8 +282,12 @@ func normalize(s *State, in *Inbound) error {
 		return errors.New("不支持的协议")
 	}
 	if in.Security == "reality" {
+		in.RealitySNI = strings.ToLower(strings.TrimSpace(in.RealitySNI))
 		if in.RealitySNI == "" {
 			in.RealitySNI = "www.microsoft.com"
+		}
+		if !hostRe.MatchString(in.RealitySNI) || net.ParseIP(in.RealitySNI) != nil {
+			return errors.New("Reality 伪装站必须是域名")
 		}
 		if in.RealityPriv == "" || in.RealityPub == "" {
 			in.RealityPriv, in.RealityPub = genReality()
@@ -281,6 +335,41 @@ func subURL(s *State) string {
 	return fmt.Sprintf("%s://%s/s/%s", scheme(), hostPort(s.Host, s.Panel.Port), s.SubToken)
 }
 
+// commit applies st to sing-box and saves it. If sing-box rejects the change
+// (bad config, port held by another program) the change is undone and the
+// previous config is started again. Caller holds stMu.
+func commit(w http.ResponseWriter, revert func()) bool {
+	if err := core.Apply(st); err != nil {
+		revert()
+		core.Apply(st)
+		fail(w, err)
+		return false
+	}
+	if err := saveState(st); err != nil {
+		fail(w, fmt.Errorf("已生效但保存失败（重启后会丢失）: %w", err))
+		return false
+	}
+	return true
+}
+
+// mergeSecrets keeps server-side keys the browser does not hold, and the
+// enabled flag, when an existing inbound is edited.
+func mergeSecrets(in, old *Inbound) {
+	in.Enabled = old.Enabled
+	if old.Security == "reality" && in.Security == "reality" {
+		in.RealityPriv, in.RealityPub = old.RealityPriv, old.RealityPub
+		if in.ShortID == "" {
+			in.ShortID = old.ShortID
+		}
+	}
+	if in.Cipher == old.Cipher {
+		in.ServerKey = old.ServerKey
+	}
+	if in.ObfsPassword == "" {
+		in.ObfsPassword = old.ObfsPassword
+	}
+}
+
 // ---------- handlers ----------
 
 func apiState(w http.ResponseWriter) {
@@ -293,7 +382,9 @@ func apiState(w http.ResponseWriter) {
 	}
 	rows := []row{}
 	for _, in := range st.Inbounds {
-		rows = append(rows, row{in, shareLink(st, in)})
+		c := *in
+		c.RealityPriv = "" // the browser never needs it; the server keeps it on edit
+		rows = append(rows, row{&c, shareLink(st, in)})
 	}
 	up := ""
 	if running {
@@ -316,23 +407,25 @@ func apiState(w http.ResponseWriter) {
 }
 
 func handleAPI(w http.ResponseWriter, r *http.Request, sub string) {
+	w.Header().Set("Cache-Control", "no-store")
 	if sub == "login" && r.Method == "POST" {
 		ip := clientIP(r)
-		if tooMany(ip) {
+		if !reserveAttempt(ip) {
 			writeJSON(w, 429, M{"error": "失败次数过多，请 15 分钟后再试"})
 			return
 		}
 		var req struct{ User, Pass string }
 		json.NewDecoder(r.Body).Decode(&req)
 		stMu.Lock()
-		ok := req.User == st.Panel.User && bcrypt.CompareHashAndPassword([]byte(st.Panel.PassHash), []byte(req.Pass)) == nil
-		user, key := st.Panel.User, st.Panel.SessionKey
+		user, key, hash := st.Panel.User, st.Panel.SessionKey, st.Panel.PassHash
 		stMu.Unlock()
-		if !ok {
-			addFail(ip)
+		// always run bcrypt so a wrong username takes as long as a wrong password
+		pwOK := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Pass)) == nil
+		if !pwOK || !hmac.Equal([]byte(req.User), []byte(user)) {
 			writeJSON(w, 401, M{"error": "用户名或密码错误"})
 			return
 		}
+		clearAttempts(ip)
 		exp := time.Now().Add(7 * 24 * time.Hour).Unix()
 		http.SetCookie(w, &http.Cookie{Name: "sbs", Value: signSession(user, exp, key), Path: "/",
 			HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil, MaxAge: 7 * 86400})
@@ -343,9 +436,11 @@ func handleAPI(w http.ResponseWriter, r *http.Request, sub string) {
 		writeJSON(w, 401, M{"error": "未登录"})
 		return
 	}
-	// CSRF: mutating requests must carry the custom header set by our JS.
-	if r.Method != "GET" && r.Header.Get("X-Req") != "1" {
-		writeJSON(w, 403, M{"error": "bad request"})
+	// read-only endpoints are GET; everything else must be POST/DELETE and carry
+	// the custom header our JS sets (a cross-site form cannot add it)
+	readOnly := sub == "state" || sub == "logs" || sub == "export"
+	if readOnly != (r.Method == "GET") || (!readOnly && r.Header.Get("X-Req") != "1") {
+		writeJSON(w, 405, M{"error": "bad request"})
 		return
 	}
 	switch sub {
@@ -372,8 +467,14 @@ func handleAPI(w http.ResponseWriter, r *http.Request, sub string) {
 					idx = i
 				}
 			}
+			if in.ID != "" && idx < 0 {
+				fail(w, errors.New("节点不存在，可能已被删除，请刷新"))
+				return
+			}
 			if idx < 0 {
 				in.ID, in.Enabled = randHex(3), true
+			} else {
+				mergeSecrets(in, st.Inbounds[idx])
 			}
 			if err := normalize(st, in); err != nil {
 				fail(w, err)
@@ -385,13 +486,10 @@ func handleAPI(w http.ResponseWriter, r *http.Request, sub string) {
 			} else {
 				st.Inbounds[idx] = in
 			}
-			if err := core.Apply(st); err != nil {
-				st.Inbounds = old
-				fail(w, err)
+			if !commit(w, func() { st.Inbounds = old }) {
 				return
 			}
-			saveState(st)
-			go openPort(in.Port, network(in.Protocol))
+			go openPorts(in.Port, network(in.Protocol))
 			writeJSON(w, 200, M{"ok": true})
 		case "DELETE":
 			id := r.URL.Query().Get("id")
@@ -405,13 +503,12 @@ func handleAPI(w http.ResponseWriter, r *http.Request, sub string) {
 				}
 			}
 			st.Inbounds = keep
-			if err := core.Apply(st); err != nil {
-				st.Inbounds = old
-				fail(w, err)
+			if !commit(w, func() { st.Inbounds = old }) {
 				return
 			}
-			saveState(st)
 			writeJSON(w, 200, M{"ok": true})
+		default:
+			writeJSON(w, 405, M{"error": "bad request"})
 		}
 	case "toggle":
 		id := r.URL.Query().Get("id")
@@ -420,23 +517,23 @@ func handleAPI(w http.ResponseWriter, r *http.Request, sub string) {
 		for _, o := range st.Inbounds {
 			if o.ID == id {
 				o.Enabled = !o.Enabled
-				if err := core.Apply(st); err != nil {
-					o.Enabled = !o.Enabled
-					fail(w, err)
+				if !commit(w, func() { o.Enabled = !o.Enabled }) {
 					return
 				}
 			}
 		}
-		saveState(st)
 		writeJSON(w, 200, M{"ok": true})
 	case "settings":
 		var req struct {
 			Host, Password, GHProxy string
 		}
-		json.NewDecoder(r.Body).Decode(&req)
-		req.Host = strings.Trim(strings.TrimSpace(req.Host), "[]")
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			fail(w, err)
+			return
+		}
+		req.Host = strings.ToLower(strings.Trim(strings.TrimSpace(req.Host), "[]"))
 		req.Password = strings.TrimSpace(req.Password)
-		if req.Host == "" || strings.ContainsAny(req.Host, "/ @?#") {
+		if net.ParseIP(req.Host) == nil && !hostRe.MatchString(req.Host) {
 			fail(w, errors.New("节点地址无效"))
 			return
 		}
@@ -446,39 +543,74 @@ func handleAPI(w http.ResponseWriter, r *http.Request, sub string) {
 		}
 		stMu.Lock()
 		defer stMu.Unlock()
-		oldPw := st.Password
+		oldPw, oldHost, oldAuto, oldGH := st.Password, st.Host, st.HostAuto, st.GHProxy
+		oldKeys := map[string]string{}
+		for _, in := range st.Inbounds {
+			oldKeys[in.ID] = in.ServerKey
+		}
 		if req.Host != st.Host {
 			st.HostAuto = false
 		}
 		st.Host, st.Password, st.GHProxy = req.Host, strings.ToLower(req.Password), strings.TrimSpace(req.GHProxy)
 		if st.Password != oldPw {
-			if err := core.Apply(st); err != nil {
-				st.Password = oldPw
-				fail(w, err)
-				return
+			// SS2022 keys are separate from the UUID: rotate them with it
+			for _, in := range st.Inbounds {
+				if strings.HasPrefix(in.Cipher, "2022-") {
+					in.ServerKey = genSSKey(in.Cipher)
+				}
 			}
 		}
-		saveState(st)
+		if !commit(w, func() {
+			st.Password, st.Host, st.HostAuto, st.GHProxy = oldPw, oldHost, oldAuto, oldGH
+			for _, in := range st.Inbounds {
+				in.ServerKey = oldKeys[in.ID]
+			}
+		}) {
+			return
+		}
 		writeJSON(w, 200, M{"ok": true})
 	case "admin":
 		var req struct{ User, Pass string }
 		json.NewDecoder(r.Body).Decode(&req)
-		if len(req.User) < 3 || len(req.Pass) < 8 {
-			fail(w, errors.New("用户名至少 3 位，密码至少 8 位"))
+		req.User = strings.TrimSpace(req.User)
+		if len(req.User) < 3 || len(req.User) > 32 || len(req.Pass) < 8 || len(req.Pass) > 64 {
+			fail(w, errors.New("用户名 3-32 位，密码 8-64 个字符（字节）"))
 			return
 		}
-		h, _ := bcrypt.GenerateFromPassword([]byte(req.Pass), bcrypt.DefaultCost)
+		h, err := bcrypt.GenerateFromPassword([]byte(req.Pass), bcrypt.DefaultCost)
+		if err != nil {
+			fail(w, err)
+			return
+		}
 		stMu.Lock()
+		old := st.Panel
 		st.Panel.User, st.Panel.PassHash, st.Panel.SessionKey = req.User, string(h), randHex(32)
-		saveState(st)
+		err = saveState(st)
+		if err != nil {
+			st.Panel = old
+		}
 		stMu.Unlock()
+		if err != nil {
+			fail(w, err)
+			return
+		}
 		writeJSON(w, 200, M{"ok": true})
 	case "cert":
 		var req struct {
 			Mode, Identifier, Challenge, CFToken, Email string
 		}
-		json.NewDecoder(r.Body).Decode(&req)
-		req.Identifier = strings.Trim(strings.TrimSpace(req.Identifier), "[]")
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			fail(w, err)
+			return
+		}
+		req.Identifier = strings.ToLower(strings.Trim(strings.TrimSpace(req.Identifier), "[]"))
+		if req.Identifier != "" && net.ParseIP(req.Identifier) == nil && !hostRe.MatchString(req.Identifier) {
+			fail(w, errors.New("证书域名或 IP 无效"))
+			return
+		}
+		if req.Challenge != "tls" && req.Challenge != "cf" {
+			req.Challenge = "http"
+		}
 		stMu.Lock()
 		if req.Mode != "acme" {
 			req.Mode = "self"
@@ -505,12 +637,20 @@ func handleAPI(w http.ResponseWriter, r *http.Request, sub string) {
 		if mode == "self" {
 			makeSelfSigned(req.Identifier)
 			stMu.Lock()
-			core.Apply(st)
+			err := core.Apply(st)
 			stMu.Unlock()
+			if err != nil {
+				fail(w, err)
+				return
+			}
 			writeJSON(w, 200, M{"ok": true, "msg": "已生成自签证书"})
 			return
 		}
-		go issueNow()
+		go func() {
+			if err := issueNow(); err != nil {
+				core.log("[sbnode] 证书申请失败: " + err.Error())
+			}
+		}()
 		writeJSON(w, 200, M{"ok": true, "msg": "已开始申请，约 10-60 秒，稍后刷新查看结果"})
 	case "restart":
 		stMu.Lock()
@@ -562,6 +702,7 @@ func handleSub(w http.ResponseWriter, r *http.Request, token string) {
 		http.NotFound(w, r)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Profile-Update-Interval", "24")
 	t := r.URL.Query().Get("type")
@@ -588,6 +729,7 @@ func serve() error {
 		return fmt.Errorf("读取配置失败（是否已安装？）: %w", err)
 	}
 	st = s
+	serving = true
 	os.MkdirAll(filepath.Join(baseDir, "bin"), 0755)
 	// a cert damaged by a crash: replace with self-signed, and re-issue if ACME
 	if _, err := tls.LoadX509KeyPair(filepath.Join(certDir, "cert.pem"), filepath.Join(certDir, "key.pem")); err != nil {
@@ -650,7 +792,7 @@ func serve() error {
 		http.NotFound(w, r)
 	})
 	srv := &http.Server{Handler: redirectPlain(mux),
-		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", p.Port))
 	if err != nil {
 		return err
@@ -658,6 +800,7 @@ func serve() error {
 	// One port serves both: TLS when the client starts a handshake, plain HTTP
 	// otherwise. So a certificate issued later takes effect without a restart.
 	plain, secure := newChanListener(ln), newChanListener(ln)
+	pending := make(chan struct{}, 256) // connections still waiting for their first byte
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -666,7 +809,14 @@ func serve() error {
 				secure.close(err)
 				return
 			}
+			select {
+			case pending <- struct{}{}:
+			default:
+				c.Close()
+				continue
+			}
 			go func() {
+				defer func() { <-pending }()
 				c.SetReadDeadline(time.Now().Add(10 * time.Second))
 				br := bufio.NewReader(c)
 				b, err := br.Peek(1)
@@ -778,13 +928,16 @@ func followPublicIP() {
 		}
 		if ip := publicIP(); ip != "" {
 			stMu.Lock()
-			if st.HostAuto && ip != st.Host {
+			sameFamily := (net.ParseIP(ip).To4() != nil) == (net.ParseIP(st.Host).To4() != nil)
+			if st.HostAuto && sameFamily && !net.ParseIP(ip).Equal(net.ParseIP(st.Host)) {
 				core.log(fmt.Sprintf("[sbnode] 公网 IP 变化 %s -> %s，已更新节点地址", st.Host, ip))
 				if st.Cert.Identifier == st.Host {
 					st.Cert.Identifier = ip
 					st.Cert.Issued, st.Cert.LastTry = false, time.Time{}
 					if st.Cert.Mode != "acme" {
 						makeSelfSigned(ip)
+					} else {
+						go issueNow()
 					}
 					core.Apply(st)
 				}

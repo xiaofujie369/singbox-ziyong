@@ -103,7 +103,11 @@ func shareLink(s *State, in *Inbound) string {
 		b, _ := json.Marshal(v)
 		return "vmess://" + base64.StdEncoding.EncodeToString(b)
 	case "shadowsocks":
+		// SIP002: legacy ciphers use base64 userinfo, AEAD-2022 uses percent-encoding
 		ui := base64.RawURLEncoding.EncodeToString([]byte(in.Cipher + ":" + ssPassword(s, in)))
+		if strings.HasPrefix(in.Cipher, "2022-") {
+			ui = url.QueryEscape(in.Cipher) + ":" + url.QueryEscape(ssPassword(s, in))
+		}
 		return fmt.Sprintf("ss://%s@%s#%s", ui, hostPort(host, in.Port), name)
 	case "hysteria2":
 		if sni != "" {
@@ -228,15 +232,27 @@ func clashConfig(s *State) string {
 	var sb strings.Builder
 	sb.WriteString("mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: warning\nipv6: true\n")
 	sb.WriteString("dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - https://1.1.1.1/dns-query\n    - https://dns.google/dns-query\n")
-	sb.WriteString("proxies:\n")
 	names := []string{}
+	var proxies []string
+	seen := map[string]bool{"节点选择": true, "自动选择": true, "DIRECT": true, "REJECT": true}
 	for _, in := range s.Inbounds {
 		if !in.Enabled {
 			continue
 		}
-		b, _ := json.Marshal(clashProxy(s, in))
-		sb.WriteString("  - " + string(b) + "\n")
-		names = append(names, linkName(s, in))
+		p := clashProxy(s, in)
+		n := p["name"].(string)
+		for seen[n] {
+			n += "-" + in.ID
+		}
+		seen[n], p["name"] = true, n
+		b, _ := json.Marshal(p)
+		proxies = append(proxies, "  - "+string(b)+"\n")
+		names = append(names, n)
+	}
+	if len(proxies) == 0 {
+		sb.WriteString("proxies: []\n")
+	} else {
+		sb.WriteString("proxies:\n" + strings.Join(proxies, ""))
 	}
 	nb, _ := json.Marshal(append([]string{"自动选择"}, append(names, "DIRECT")...))
 	ab, _ := json.Marshal(names)
@@ -322,9 +338,15 @@ func singboxOutbound(s *State, in *Inbound) M {
 
 func singboxClient(s *State) string {
 	outs := []M{}
+	seen := map[string]bool{}
 	for _, in := range s.Inbounds {
 		if in.Enabled {
-			outs = append(outs, singboxOutbound(s, in))
+			o := singboxOutbound(s, in)
+			for seen[o["tag"].(string)] {
+				o["tag"] = o["tag"].(string) + "-" + in.ID
+			}
+			seen[o["tag"].(string)] = true
+			outs = append(outs, o)
 		}
 	}
 	b, _ := json.MarshalIndent(M{"outbounds": outs}, "", "  ")

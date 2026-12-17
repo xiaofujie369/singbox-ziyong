@@ -96,7 +96,7 @@ func readState(p string) (*State, error) {
 	if err := json.Unmarshal(b, s); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", p, err)
 	}
-	if s.Panel.Port == 0 || s.Password == "" {
+	if s.Panel.Port == 0 || s.Password == "" || s.Panel.User == "" || s.Panel.PassHash == "" || len(s.Panel.SessionKey) < 32 {
 		return nil, fmt.Errorf("%s 内容不完整", p)
 	}
 	return s, nil

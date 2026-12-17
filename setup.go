@@ -101,6 +101,10 @@ func publicIP() string {
 		if err != nil {
 			continue
 		}
+		if resp.StatusCode != 200 {
+			resp.Body.Close()
+			continue
+		}
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 100))
 		resp.Body.Close()
 		ip := strings.TrimSpace(string(b))
@@ -182,7 +186,10 @@ func setup() error {
 		fmt.Println("使用加速", p)
 	} else if _, err := latestTag(""); err != nil {
 		fmt.Println("失败")
-		s.GHProxy = ask("请输入 GitHub 加速前缀（留空则直连）", "https://ghfast.top")
+		s.GHProxy = ask("请输入 GitHub 加速前缀（直接回车用默认值，输入 - 表示直连）", "https://ghfast.top")
+		if s.GHProxy == "-" {
+			s.GHProxy = ""
+		}
 	} else {
 		fmt.Println("正常")
 	}
@@ -271,6 +278,15 @@ func setup() error {
 		return err
 	}
 	st = s
+	// if anything below fails, drop the half-written install so a rerun starts
+	// fresh (and prints a new admin password) instead of offering "update"
+	done := false
+	defer func() {
+		if !done {
+			os.Remove(statePath)
+			os.Remove(statePath + ".bak")
+		}
+	}()
 
 	fmt.Println("\n下载 sing-box 最新内核 ...")
 	if _, err := updateCore(s.GHProxy, func(l string) { fmt.Println("  " + l) }); err != nil {
@@ -296,13 +312,14 @@ func setup() error {
 		}
 	}
 	for _, in := range st.Inbounds {
-		openPort(in.Port, network(in.Protocol))
+		openPorts(in.Port, network(in.Protocol))
 	}
 	openPort(st.Panel.Port, "tcp")
 
 	if err := installService(); err != nil {
 		return err
 	}
+	done = true
 	time.Sleep(time.Second)
 	printInfo(st, adminPass)
 	return nil
@@ -464,7 +481,14 @@ func stopService() {
 		run("/etc/init.d/sbnode", "stop")
 	case "nohup":
 		if p, err := os.ReadFile("/var/run/sbnode.pid"); err == nil {
-			exec.Command("kill", strings.TrimSpace(string(p))).Run()
+			pid := strings.TrimSpace(string(p))
+			// the pid file may be stale after a reboot: only kill our own process
+			if cl, err := os.ReadFile("/proc/" + pid + "/cmdline"); err == nil && strings.Contains(string(cl), "sbnode") {
+				exec.Command("kill", pid).Run()
+				for i := 0; i < 50 && exec.Command("kill", "-0", pid).Run() == nil; i++ {
+					time.Sleep(100 * time.Millisecond)
+				}
+			}
 		}
 	}
 }

@@ -137,7 +137,7 @@ pre{white-space:pre-wrap;max-height:60vh;overflow:auto;margin:0}
       <h2>管理员账号</h2>
       <div class="row">
         <label><span>用户名</span><input id="au" autocomplete="off"></label>
-        <label><span>新密码（≥8 位）</span><input id="ap" type="password" autocomplete="new-password"></label>
+        <label><span>新密码（8-64 位）</span><input id="ap" type="password" autocomplete="new-password"></label>
       </div>
       <button class="pri" onclick="saveAdmin()">修改</button>
     </div>
@@ -207,7 +207,7 @@ document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
 
 const PN={vless:'VLESS',vmess:'VMess',trojan:'Trojan',shadowsocks:'Shadowsocks',hysteria2:'Hysteria2',tuic:'TUIC',anytls:'AnyTLS',socks:'SOCKS5',http:'HTTP'};
 function desc(i){let d=[];if(i.transport&&i.transport!=='tcp')d.push(i.transport);if(i.security&&i.security!=='none')d.push(i.security);if(i.flow)d.push('vision');if(i.cipher)d.push(i.cipher);if(i.obfs)d.push('obfs');return d.join(' / ')}
-async function load(){
+async function load(fill=true){
   try{S=await api('state')}catch(e){return}
   show(true);
   $('#ver').textContent='v'+S.version;
@@ -226,11 +226,12 @@ async function load(){
     <span class=mut>对象</span><span class=mono>${esc(ce.identifier)}</span>
     <span class=mut>状态</span><span>${ce.issued?'<span class=ok>已签发</span>':(ce.mode==='acme'?'<span class=warn>未签发，暂用自签</span>':'自签（客户端需允许不安全证书）')}</span>
     <span class=mut>到期</span><span>${na}</span>${ce.error?`<span class=mut>最近错误</span><span class="bad mono">${esc(ce.error)}</span>`:''}`;
+  if(fill){ // the 15s poll only refreshes status, never what the user is typing
   $('#cm').value=ce.mode;$('#cid').value=ce.identifier;$('#cch').value=ce.challenge||'http';$('#cem').value=ce.email||'';
-  $('#shost').value=S.host;$('#spw').value=S.password;$('#sgh').value=S.gh_proxy||'';$('#au').value=S.user;
+  $('#shost').value=S.host;$('#spw').value=S.password;$('#sgh').value=S.gh_proxy||'';$('#au').value=S.user;}
   $('#coreinfo').innerHTML=`<span class=mut>版本</span><span>${esc(c.version||'未安装')}</span><span class=mut>状态</span><span>${c.running?'运行中 '+esc(c.uptime):'未运行'}</span>${c.error?`<span class=mut>错误</span><span class=bad>${esc(c.error)}</span>`:''}`;
 }
-async function loadLogs(){const j=await api('logs');$('#logs').textContent=j.logs.join('\n')||'(空)'}
+async function loadLogs(){const j=await api('logs');$('#logs').textContent=(j.logs||[]).join('\n')||'(空)'}
 
 const SEC={vless:['reality','tls','none'],vmess:['none','tls'],trojan:['tls','reality'],anytls:['tls','reality']};
 const SECN={reality:'Reality',tls:'TLS',none:'无'};
@@ -257,12 +258,12 @@ function editIn(id){
   $('#dlg').showModal()}
 async function saveIn(e){
   e.preventDefault();const p=$('#fproto').value;const keep=cur&&cur.id&&cur.protocol===p?cur:{};
-  const b={id:$('#fid').value,protocol:p,port:+$('#fport').value,name:$('#fname').value,enabled:keep.enabled!==false,
+  const b={id:$('#fid').value,protocol:p,port:+$('#fport').value,name:$('#fname').value,
     security:SEC[p]?$('#fsec').value:'',transport:['vless','vmess','trojan'].includes(p)?$('#ftr').value:'',
     path:$('#fpath').value.trim(),flow:$('#fflow').value,reality_sni:$('#frsni').value.trim(),
-    reality_priv:keep.reality_priv||'',reality_pub:keep.reality_pub||'',short_id:keep.short_id||'',
-    cipher:$('#fcipher').value,server_key:keep.cipher===$('#fcipher').value?keep.server_key||'':'',
-    obfs:!!$('#fobfs').value,obfs_password:keep.obfs_password||'',cc:$('#fcc').value};
+    short_id:keep.short_id||'',
+    cipher:$('#fcipher').value,
+    obfs:!!$('#fobfs').value,cc:$('#fcc').value};
   try{await api('inbound',{method:'POST',body:b});$('#dlg').close();toast('已保存并生效');load()}catch(x){toast(x.message,1)}}
 async function delIn(id){if(!confirm('确定删除这个节点？'))return;try{await api('inbound?id='+id,{method:'DELETE'});toast('已删除');load()}catch(x){toast(x.message,1)}}
 async function toggleIn(id){try{await api('toggle?id='+id,{method:'POST'});load()}catch(x){toast(x.message,1)}}
@@ -275,7 +276,7 @@ async function saveAdmin(){try{await api('admin',{method:'POST',body:{user:$('#a
 async function act(a,msg,btn){if(btn){btn.disabled=true;btn.textContent='处理中...'}
   try{const j=await api(a,{method:'POST'});toast(j.msg||msg||'完成')}catch(x){toast(x.message,1)}
   if(btn){btn.disabled=false;btn.textContent='更新到最新版'}load()}
-load();setInterval(()=>{if(!$('#app').classList.contains('hide')&&!$('#dlg').open)load()},15000);
+load();setInterval(()=>{if(!$('#app').classList.contains('hide')&&!$('#dlg').open)load(false)},15000);
 </script>
 </body>
 </html>

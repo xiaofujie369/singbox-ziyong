@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -139,7 +140,8 @@ func buildConfig(s *State) ([]byte, int) {
 		"log":       M{"level": "warn", "timestamp": true},
 		"inbounds":  ins,
 		"outbounds": []M{{"type": "direct", "tag": "direct"}},
-		"route":     M{"final": "direct"},
+		// nodes are for reaching the internet, not the VPS's own LAN / localhost
+		"route": M{"rules": []M{{"ip_is_private": true, "action": "reject"}}, "final": "direct"},
 	}
 	b, _ := json.MarshalIndent(cfg, "", "  ")
 	return b, len(ins)
@@ -174,7 +176,10 @@ type Core struct {
 
 var core = &Core{}
 
+var ansiRe = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
 func (c *Core) log(line string) {
+	line = ansiRe.ReplaceAllString(line, "")
 	c.logMu.Lock()
 	c.logs = append(c.logs, line)
 	if len(c.logs) > 300 {
@@ -186,7 +191,7 @@ func (c *Core) log(line string) {
 func (c *Core) Logs() []string {
 	c.logMu.Lock()
 	defer c.logMu.Unlock()
-	return append([]string(nil), c.logs...)
+	return append([]string{}, c.logs...)
 }
 
 func (c *Core) Running() (bool, time.Time, string) {
@@ -224,7 +229,24 @@ func (c *Core) Apply(s *State) error {
 		return err
 	}
 	c.Restart(n > 0)
+	if n > 0 {
+		// a port held by another program only shows up when sing-box binds it
+		time.Sleep(1500 * time.Millisecond)
+		if running, _, _ := c.Running(); !running {
+			return fmt.Errorf("sing-box 启动失败: %s", c.lastCoreLine())
+		}
+	}
 	return nil
+}
+
+func (c *Core) lastCoreLine() string {
+	logs := c.Logs()
+	for i := len(logs) - 1; i >= 0; i-- {
+		if !strings.HasPrefix(logs[i], "[sbnode]") {
+			return logs[i]
+		}
+	}
+	return "未知原因，请看日志"
 }
 
 func (c *Core) stopLocked() {
@@ -275,14 +297,17 @@ func (c *Core) startLocked(gen int) {
 	cmd.Stdout, cmd.Stderr = pw, pw
 	go func() {
 		sc := bufio.NewScanner(pr)
+		sc.Buffer(make([]byte, 64<<10), 1<<20)
 		for sc.Scan() {
 			c.log(sc.Text())
 		}
+		io.Copy(io.Discard, pr) // keep draining so sing-box never blocks on a full pipe
 	}()
 	if err := cmd.Start(); err != nil {
 		c.lastErr = err.Error()
-		c.log("启动失败: " + err.Error())
+		c.log("[sbnode] 启动失败: " + err.Error() + "，5 秒后重试")
 		pw.Close()
+		go c.retry(gen)
 		return
 	}
 	c.cmd, c.started = cmd, time.Now()
@@ -304,15 +329,17 @@ func (c *Core) startLocked(gen int) {
 		}
 		c.lastErr = msg
 		c.log("[sbnode] " + msg + "，5 秒后重启")
-		go func() {
-			time.Sleep(5 * time.Second)
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if c.gen == gen && c.cmd == nil {
-				c.startLocked(gen)
-			}
-		}()
+		go c.retry(gen)
 	}()
+}
+
+func (c *Core) retry(gen int) {
+	time.Sleep(5 * time.Second)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gen == gen && c.cmd == nil {
+		c.startLocked(gen)
+	}
 }
 
 func coreVersion() string {
@@ -420,7 +447,7 @@ func updateCore(proxy string, logf func(string)) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		_, err = io.Copy(f, tr)
+		_, err = io.Copy(f, io.LimitReader(tr, 256<<20))
 		f.Close()
 		if err != nil {
 			return "", err
