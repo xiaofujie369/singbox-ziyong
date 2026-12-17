@@ -147,15 +147,31 @@ func obtainCert(c CertConf) (time.Time, error) {
 		b, _ := json.Marshal(u)
 		writeFileSync(filepath.Join(baseDir, "acme", "account.json"), b, 0600)
 	}
-	req := certificate.ObtainRequest{Domains: []string{c.Identifier}, Bundle: true}
+	var res *certificate.Resource
+	keyPEM := []byte(nil)
 	if isIP {
-		req.Profile = "shortlived"
+		// Let's Encrypt rejects a CSR with an IP in the Common Name, which lego
+		// would add, so build the CSR ourselves with the IP only in the SAN.
+		key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		der, err := x509.CreateCertificateRequest(rand.Reader,
+			&x509.CertificateRequest{IPAddresses: []net.IP{net.ParseIP(c.Identifier)}}, key)
+		if err != nil {
+			return time.Time{}, err
+		}
+		csr, _ := x509.ParseCertificateRequest(der)
+		res, err = cl.Certificate.ObtainForCSR(certificate.ObtainForCSRRequest{CSR: csr, Bundle: true, Profile: "shortlived"})
+		if err != nil {
+			return time.Time{}, err
+		}
+		keyPEM = certcrypto.PEMEncode(key)
+	} else {
+		res, err = cl.Certificate.Obtain(certificate.ObtainRequest{Domains: []string{c.Identifier}, Bundle: true})
+		if err != nil {
+			return time.Time{}, err
+		}
+		keyPEM = res.PrivateKey
 	}
-	res, err := cl.Certificate.Obtain(req)
-	if err != nil {
-		return time.Time{}, err
-	}
-	if err := writeCert(res.Certificate, res.PrivateKey); err != nil {
+	if err := writeCert(res.Certificate, keyPEM); err != nil {
 		return time.Time{}, err
 	}
 	certs, err := certcrypto.ParsePEMBundle(res.Certificate)

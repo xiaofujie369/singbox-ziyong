@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
@@ -606,7 +607,6 @@ func serve() error {
 		core.log("[sbnode] " + err.Error())
 	}
 	p := st.Panel
-	useTLS := st.Cert.Issued
 	stMu.Unlock()
 	go certLoop()
 	go func() {
@@ -649,28 +649,103 @@ func serve() error {
 		}
 		http.NotFound(w, r)
 	})
-	srv := &http.Server{Addr: fmt.Sprintf(":%d", p.Port), Handler: mux,
+	srv := &http.Server{Handler: redirectPlain(mux),
 		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
-	if useTLS {
-		var mu sync.Mutex
-		var cached *tls.Certificate
-		var mtime time.Time
-		srv.TLSConfig = &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			fi, err := os.Stat(filepath.Join(certDir, "cert.pem"))
-			if err == nil && (cached == nil || fi.ModTime().After(mtime)) {
-				c, err := tls.LoadX509KeyPair(filepath.Join(certDir, "cert.pem"), filepath.Join(certDir, "key.pem"))
-				if err == nil {
-					cached, mtime = &c, fi.ModTime()
-				}
-			}
-			return cached, nil
-		}}
-		return srv.ListenAndServeTLS("", "")
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", p.Port))
+	if err != nil {
+		return err
 	}
-	return srv.ListenAndServe()
+	// One port serves both: TLS when the client starts a handshake, plain HTTP
+	// otherwise. So a certificate issued later takes effect without a restart.
+	plain, secure := newChanListener(ln), newChanListener(ln)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				plain.close(err)
+				secure.close(err)
+				return
+			}
+			go func() {
+				c.SetReadDeadline(time.Now().Add(10 * time.Second))
+				br := bufio.NewReader(c)
+				b, err := br.Peek(1)
+				if err != nil {
+					c.Close()
+					return
+				}
+				c.SetReadDeadline(time.Time{})
+				pc := &peekedConn{Conn: c, r: br}
+				if b[0] == 0x16 {
+					secure.ch <- pc
+				} else {
+					plain.ch <- pc
+				}
+			}()
+		}
+	}()
+	var mu sync.Mutex
+	var cached *tls.Certificate
+	var mtime time.Time
+	cfg := &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		fi, err := os.Stat(filepath.Join(certDir, "cert.pem"))
+		if err == nil && (cached == nil || !fi.ModTime().Equal(mtime)) {
+			c, err := tls.LoadX509KeyPair(filepath.Join(certDir, "cert.pem"), filepath.Join(certDir, "key.pem"))
+			if err == nil {
+				cached, mtime = &c, fi.ModTime()
+			}
+		}
+		return cached, nil
+	}}
+	go srv.Serve(tls.NewListener(secure, cfg))
+	return srv.Serve(plain)
 }
+
+// redirectPlain sends plain-HTTP visitors to HTTPS once a real certificate exists.
+func redirectPlain(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stMu.Lock()
+		issued := st.Cert.Issued
+		stMu.Unlock()
+		if r.TLS == nil && issued {
+			http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusMovedPermanently)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+type peekedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *peekedConn) Read(b []byte) (int, error) { return c.r.Read(b) }
+
+type chanListener struct {
+	net.Listener
+	ch   chan net.Conn
+	done chan struct{}
+	once sync.Once
+	err  error
+}
+
+func newChanListener(l net.Listener) *chanListener {
+	return &chanListener{Listener: l, ch: make(chan net.Conn), done: make(chan struct{})}
+}
+
+func (l *chanListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.done:
+		return nil, l.err
+	}
+}
+
+func (l *chanListener) close(err error) { l.once.Do(func() { l.err = err; close(l.done) }) }
 
 // recoverCore re-downloads sing-box if the binary is missing or broken.
 func recoverCore() {
