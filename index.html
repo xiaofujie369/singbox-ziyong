@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>sbnode</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--fg:#1d2129;--mut:#6b7280;--line:#e5e7eb;--pri:#2563eb;--ok:#16a34a;--bad:#dc2626;--warn:#d97706}
+@media (prefers-color-scheme:dark){:root{--bg:#111318;--card:#1a1d24;--fg:#e5e7eb;--mut:#9ca3af;--line:#2b2f38;--pri:#3b82f6}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--fg)}
+.wrap{max-width:980px;margin:0 auto;padding:16px}
+header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+header h1{font-size:18px;margin:0;flex:1}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:14px}
+.card h2{font-size:15px;margin:0 0 12px}
+.tabs{display:flex;gap:4px;margin-bottom:12px;flex-wrap:wrap}
+.tabs button{background:none;border:1px solid transparent;color:var(--mut)}
+.tabs button.on{background:var(--card);border-color:var(--line);color:var(--fg)}
+button{font:inherit;padding:6px 12px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
+button.pri{background:var(--pri);border-color:var(--pri);color:#fff}
+button.bad{color:var(--bad)}
+button:disabled{opacity:.5}
+input,select,textarea{font:inherit;padding:6px 8px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg);width:100%}
+textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
+label{display:block;margin-bottom:10px}label>span{display:block;color:var(--mut);font-size:12px;margin-bottom:3px}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
+table{width:100%;border-collapse:collapse}td,th{padding:8px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+th{color:var(--mut);font-weight:500;font-size:12px}
+.tag{display:inline-block;padding:1px 7px;border-radius:10px;font-size:12px;border:1px solid var(--line)}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}.mut{color:var(--mut)}
+.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;word-break:break-all}
+.acts{display:flex;gap:6px;flex-wrap:wrap}
+.kv{display:grid;grid-template-columns:110px 1fr;gap:6px 12px}
+#toast{position:fixed;left:50%;top:16px;transform:translateX(-50%);background:#111;color:#fff;padding:8px 14px;border-radius:8px;display:none;z-index:9;max-width:90vw}
+dialog{border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--fg);width:min(560px,94vw);padding:18px}
+dialog::backdrop{background:rgba(0,0,0,.4)}
+pre{white-space:pre-wrap;max-height:60vh;overflow:auto;margin:0}
+.login{max-width:340px;margin:12vh auto}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<div id="toast"></div>
+
+<div id="login" class="login card hide">
+  <h2>sbnode 登录</h2>
+  <form onsubmit="login(event)">
+    <label><span>用户名</span><input id="lu" autocomplete="username" required></label>
+    <label><span>密码</span><input id="lp" type="password" autocomplete="current-password" required></label>
+    <button class="pri" style="width:100%">登录</button>
+  </form>
+</div>
+
+<div id="app" class="wrap hide">
+  <header>
+    <h1>sbnode <span class="mut" id="ver" style="font-size:12px"></span></h1>
+    <span id="corestat"></span>
+    <button onclick="logout()">退出</button>
+  </header>
+  <div class="tabs">
+    <button data-t="nodes" class="on">节点</button>
+    <button data-t="sub">订阅</button>
+    <button data-t="cert">证书</button>
+    <button data-t="set">设置</button>
+    <button data-t="log">日志</button>
+  </div>
+
+  <section id="t-nodes">
+    <div class="card">
+      <div style="display:flex;align-items:center;margin-bottom:8px"><h2 style="flex:1;margin:0">节点列表</h2><button class="pri" onclick="editIn()">+ 添加协议</button></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>名称</th><th>协议</th><th>端口</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody id="inlist"></tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <section id="t-sub" class="hide">
+    <div class="card">
+      <h2>订阅链接</h2>
+      <div class="kv">
+        <span class="mut">通用 Base64</span><span class="acts"><span class="mono" id="sub1"></span><button onclick="copy($('#sub1').textContent)">复制</button></span>
+        <span class="mut">Clash Meta</span><span class="acts"><span class="mono" id="sub2"></span><button onclick="copy($('#sub2').textContent)">复制</button></span>
+        <span class="mut">sing-box</span><span class="acts"><span class="mono" id="sub3"></span><button onclick="copy($('#sub3').textContent)">复制</button></span>
+      </div>
+      <p class="mut">v2rayN / Shadowrocket / NekoBox 用通用链接；Clash Verge / mihomo 用 Clash 链接。订阅链接泄露后点"重置"，旧链接立即失效。</p>
+      <div class="acts"><button class="bad" onclick="resetSub()">重置订阅地址</button><button onclick="exportAll()">导出全部节点</button></div>
+    </div>
+    <div class="card hide" id="exp">
+      <h2>导出</h2>
+      <label><span>全部分享链接（逐行）</span><textarea id="exLinks" rows="5" readonly></textarea></label>
+      <div class="acts" style="margin-bottom:10px"><button onclick="copy($('#exLinks').value)">复制链接</button></div>
+      <label><span>Clash Meta 配置</span><textarea id="exClash" rows="8" readonly></textarea></label>
+      <div class="acts" style="margin-bottom:10px"><button onclick="copy($('#exClash').value)">复制</button><button onclick="dl('sbnode.yaml',$('#exClash').value)">下载 yaml</button></div>
+      <label><span>sing-box outbounds</span><textarea id="exSb" rows="8" readonly></textarea></label>
+      <div class="acts"><button onclick="copy($('#exSb').value)">复制</button></div>
+    </div>
+  </section>
+
+  <section id="t-cert" class="hide">
+    <div class="card">
+      <h2>证书状态</h2>
+      <div class="kv" id="certinfo"></div>
+    </div>
+    <div class="card">
+      <h2>重新配置证书</h2>
+      <div class="row">
+        <label><span>方式</span><select id="cm"><option value="acme">Let's Encrypt 自动申请</option><option value="self">自签证书</option></select></label>
+        <label><span>域名或 IP（留空=节点地址）</span><input id="cid"></label>
+        <label><span>验证方式</span><select id="cch"><option value="http">HTTP-01（80 端口）</option><option value="tls">TLS-ALPN-01（443 端口）</option><option value="cf">Cloudflare DNS（仅域名）</option></select></label>
+      </div>
+      <div class="row">
+        <label><span>Cloudflare API Token（留空=沿用）</span><input id="ccf" type="password"></label>
+        <label><span>邮箱（可空）</span><input id="cem"></label>
+      </div>
+      <p class="mut">IP 证书是 Let's Encrypt 6 天短期证书，面板自动续期；NAT 机器 80/443 不通时请用域名 + Cloudflare DNS，或者用自签 / Reality。</p>
+      <button class="pri" onclick="saveCert()">保存并申请</button>
+    </div>
+  </section>
+
+  <section id="t-set" class="hide">
+    <div class="card">
+      <h2>节点设置</h2>
+      <label><span>节点地址（写入分享链接的域名或 IP）</span><input id="shost"></label>
+      <label><span>节点密码（所有协议共用，UUID 格式）</span>
+        <div class="acts" style="flex-wrap:nowrap"><input id="spw" class="mono"><button onclick="$('#spw').value=uuid()">随机</button></div></label>
+      <label><span>GitHub 加速前缀（国内机更新内核用，可空，如 https://ghfast.top）</span><input id="sgh"></label>
+      <button class="pri" onclick="saveSet()">保存</button>
+    </div>
+    <div class="card">
+      <h2>sing-box 内核</h2>
+      <div class="kv" id="coreinfo" style="margin-bottom:12px"></div>
+      <div class="acts"><button onclick="act('restart','已重启')">重启内核</button><button onclick="act('update','',this)">更新到最新版</button></div>
+    </div>
+    <div class="card">
+      <h2>管理员账号</h2>
+      <div class="row">
+        <label><span>用户名</span><input id="au" autocomplete="off"></label>
+        <label><span>新密码（≥8 位）</span><input id="ap" type="password" autocomplete="new-password"></label>
+      </div>
+      <button class="pri" onclick="saveAdmin()">修改</button>
+    </div>
+  </section>
+
+  <section id="t-log" class="hide">
+    <div class="card">
+      <div style="display:flex;align-items:center;margin-bottom:8px"><h2 style="flex:1;margin:0">最近日志</h2><button onclick="loadLogs()">刷新</button></div>
+      <pre class="mono" id="logs"></pre>
+    </div>
+  </section>
+</div>
+
+<dialog id="dlg">
+  <form onsubmit="saveIn(event)">
+    <h2 id="dlgt" style="margin-top:0">添加协议</h2>
+    <input type="hidden" id="fid">
+    <div class="row">
+      <label><span>协议</span><select id="fproto" onchange="formVis()">
+        <option value="vless">VLESS</option><option value="vmess">VMess</option><option value="trojan">Trojan</option>
+        <option value="shadowsocks">Shadowsocks</option><option value="hysteria2">Hysteria2</option><option value="tuic">TUIC v5</option>
+        <option value="anytls">AnyTLS</option><option value="socks">SOCKS5</option><option value="http">HTTP</option>
+      </select></label>
+      <label><span>端口</span><input id="fport" type="number" min="1" max="65535" required></label>
+    </div>
+    <label><span>名称（可空）</span><input id="fname"></label>
+    <div class="row">
+      <label data-f="sec"><span>安全</span><select id="fsec" onchange="formVis()"></select></label>
+      <label data-f="tr"><span>传输</span><select id="ftr" onchange="formVis()"></select></label>
+    </div>
+    <label data-f="path"><span id="fpathl">路径</span><input id="fpath" placeholder="留空随机"></label>
+    <label data-f="flow"><span>流控</span><select id="fflow"><option value="xtls-rprx-vision">xtls-rprx-vision</option><option value="">无</option></select></label>
+    <label data-f="rsni"><span>Reality 伪装站（需支持 TLS1.3 + H2）</span><input id="frsni" placeholder="www.microsoft.com"></label>
+    <label data-f="cipher"><span>加密</span><select id="fcipher">
+      <option>2022-blake3-aes-128-gcm</option><option>2022-blake3-aes-256-gcm</option><option>2022-blake3-chacha20-poly1305</option>
+      <option>aes-128-gcm</option><option>aes-256-gcm</option><option>chacha20-ietf-poly1305</option></select></label>
+    <label data-f="obfs"><span>Salamander 混淆</span><select id="fobfs"><option value="">关闭</option><option value="1">开启</option></select></label>
+    <label data-f="cc"><span>拥塞控制</span><select id="fcc"><option>bbr</option><option>cubic</option><option>new_reno</option></select></label>
+    <div class="acts" style="justify-content:flex-end;margin-top:6px">
+      <button type="button" onclick="$('#dlg').close()">取消</button><button class="pri">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+const $=s=>document.querySelector(s);
+const base=location.pathname.replace(/\/?$/,'/');
+let S=null,cur=null;
+function toast(m,bad){const t=$('#toast');t.textContent=m;t.style.background=bad?'#b91c1c':'#111';t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',bad?5000:2200)}
+async function api(p,opt={}){
+  opt.headers={'X-Req':'1','Content-Type':'application/json'};
+  if(opt.body&&typeof opt.body!=='string')opt.body=JSON.stringify(opt.body);
+  const r=await fetch(base+'api/'+p,opt);let j={};try{j=await r.json()}catch(e){}
+  if(r.status===401&&p!=='login'){show(false);throw new Error('未登录')}
+  if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function copy(t){if(navigator.clipboard&&isSecureContext){navigator.clipboard.writeText(t).then(()=>toast('已复制'))}else{const a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove();toast('已复制')}}
+function dl(n,t){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([t]));a.download=n;a.click()}
+function uuid(){return ([1e7]+-1e3+-4e3+-8e3+-1e11).replace(/[018]/g,c=>(c^crypto.getRandomValues(new Uint8Array(1))[0]&15>>c/4).toString(16))}
+function show(ok){$('#login').classList.toggle('hide',ok);$('#app').classList.toggle('hide',!ok)}
+async function login(e){e.preventDefault();try{await api('login',{method:'POST',body:{user:$('#lu').value,pass:$('#lp').value}});show(true);load()}catch(x){toast(x.message,1)}}
+async function logout(){await api('logout',{method:'POST'});show(false)}
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on',x===b));
+  document.querySelectorAll('section').forEach(s=>s.classList.toggle('hide',s.id!=='t-'+b.dataset.t));
+  if(b.dataset.t==='log')loadLogs()});
+
+const PN={vless:'VLESS',vmess:'VMess',trojan:'Trojan',shadowsocks:'Shadowsocks',hysteria2:'Hysteria2',tuic:'TUIC',anytls:'AnyTLS',socks:'SOCKS5',http:'HTTP'};
+function desc(i){let d=[];if(i.transport&&i.transport!=='tcp')d.push(i.transport);if(i.security&&i.security!=='none')d.push(i.security);if(i.flow)d.push('vision');if(i.cipher)d.push(i.cipher);if(i.obfs)d.push('obfs');return d.join(' / ')}
+async function load(){
+  try{S=await api('state')}catch(e){return}
+  show(true);
+  $('#ver').textContent='v'+S.version;
+  const c=S.core;$('#corestat').innerHTML=c.running?`<span class="tag ok">● 运行中 ${esc(c.uptime)}</span>`:`<span class="tag bad">● 未运行</span>`;
+  $('#inlist').innerHTML=S.inbounds.length?S.inbounds.map(i=>`<tr>
+    <td>${esc(i.name||'')||'<span class=mut>'+esc(i.protocol+'-'+i.port)+'</span>'}</td>
+    <td>${PN[i.protocol]}<div class="mut" style="font-size:12px">${esc(desc(i))}</div></td>
+    <td>${i.port}</td>
+    <td>${i.enabled?'<span class=ok>启用</span>':'<span class=mut>停用</span>'}</td>
+    <td class="acts"><button onclick="copy(S.inbounds.find(x=>x.id==='${i.id}').link)">复制链接</button>
+      <button onclick="editIn('${i.id}')">编辑</button><button onclick="toggleIn('${i.id}')">${i.enabled?'停用':'启用'}</button>
+      <button class="bad" onclick="delIn('${i.id}')">删除</button></td></tr>`).join(''):'<tr><td colspan=5 class=mut>还没有节点，点右上角添加</td></tr>';
+  $('#sub1').textContent=S.sub;$('#sub2').textContent=S.sub+'?type=clash';$('#sub3').textContent=S.sub+'?type=singbox';
+  const ce=S.cert,na=ce.not_after&&!ce.not_after.startsWith('0001')?new Date(ce.not_after).toLocaleString():'-';
+  $('#certinfo').innerHTML=`<span class=mut>方式</span><span>${ce.mode==='acme'?"Let's Encrypt（"+esc(ce.challenge)+"）":'自签'}</span>
+    <span class=mut>对象</span><span class=mono>${esc(ce.identifier)}</span>
+    <span class=mut>状态</span><span>${ce.issued?'<span class=ok>已签发</span>':(ce.mode==='acme'?'<span class=warn>未签发，暂用自签</span>':'自签（客户端需允许不安全证书）')}</span>
+    <span class=mut>到期</span><span>${na}</span>${ce.error?`<span class=mut>最近错误</span><span class="bad mono">${esc(ce.error)}</span>`:''}`;
+  $('#cm').value=ce.mode;$('#cid').value=ce.identifier;$('#cch').value=ce.challenge||'http';$('#cem').value=ce.email||'';
+  $('#shost').value=S.host;$('#spw').value=S.password;$('#sgh').value=S.gh_proxy||'';$('#au').value=S.user;
+  $('#coreinfo').innerHTML=`<span class=mut>版本</span><span>${esc(c.version||'未安装')}</span><span class=mut>状态</span><span>${c.running?'运行中 '+esc(c.uptime):'未运行'}</span>${c.error?`<span class=mut>错误</span><span class=bad>${esc(c.error)}</span>`:''}`;
+}
+async function loadLogs(){const j=await api('logs');$('#logs').textContent=j.logs.join('\n')||'(空)'}
+
+const SEC={vless:['reality','tls','none'],vmess:['none','tls'],trojan:['tls','reality'],anytls:['tls','reality']};
+const SECN={reality:'Reality',tls:'TLS',none:'无'};
+function opts(sel,list,names,val){sel.innerHTML=list.map(v=>`<option value="${v}">${names?names[v]:v}</option>`).join('');if(list.includes(val))sel.value=val}
+function formVis(){
+  const p=$('#fproto').value,sec=SEC[p];
+  vis('sec',!!sec);if(sec)opts($('#fsec'),sec,SECN,$('#fsec').value);
+  const s=sec?$('#fsec').value:'';
+  const hasTr=['vless','vmess','trojan'].includes(p);vis('tr',hasTr);
+  if(hasTr)opts($('#ftr'),s==='reality'?['tcp','grpc']:['tcp','ws','grpc','httpupgrade'],null,$('#ftr').value);
+  const t=hasTr?$('#ftr').value:'tcp';
+  vis('path',hasTr&&t!=='tcp');$('#fpathl').textContent=t==='grpc'?'gRPC serviceName':'路径';
+  vis('flow',p==='vless'&&t==='tcp'&&s!=='none');vis('rsni',s==='reality');
+  vis('cipher',p==='shadowsocks');vis('obfs',p==='hysteria2');vis('cc',p==='tuic');
+}
+function vis(f,on){document.querySelector(`[data-f="${f}"]`).classList.toggle('hide',!on)}
+function editIn(id){
+  const i=id?S.inbounds.find(x=>x.id===id):{protocol:'vless',security:'reality',transport:'tcp',flow:'xtls-rprx-vision',port:10000+Math.floor(Math.random()*50000)};
+  cur=i;$('#dlgt').textContent=id?'编辑协议':'添加协议';
+  $('#fid').value=i.id||'';$('#fproto').value=i.protocol;$('#fport').value=i.port;$('#fname').value=i.name||'';
+  formVis();$('#fsec').value=i.security||'';formVis();$('#ftr').value=i.transport||'tcp';formVis();
+  $('#fpath').value=i.path||'';$('#fflow').value=i.flow||'';$('#frsni').value=i.reality_sni||'';
+  $('#fcipher').value=i.cipher||'2022-blake3-aes-128-gcm';$('#fobfs').value=i.obfs?'1':'';$('#fcc').value=i.cc||'bbr';
+  $('#dlg').showModal()}
+async function saveIn(e){
+  e.preventDefault();const p=$('#fproto').value;const keep=cur&&cur.id&&cur.protocol===p?cur:{};
+  const b={id:$('#fid').value,protocol:p,port:+$('#fport').value,name:$('#fname').value,enabled:keep.enabled!==false,
+    security:SEC[p]?$('#fsec').value:'',transport:['vless','vmess','trojan'].includes(p)?$('#ftr').value:'',
+    path:$('#fpath').value.trim(),flow:$('#fflow').value,reality_sni:$('#frsni').value.trim(),
+    reality_priv:keep.reality_priv||'',reality_pub:keep.reality_pub||'',short_id:keep.short_id||'',
+    cipher:$('#fcipher').value,server_key:keep.cipher===$('#fcipher').value?keep.server_key||'':'',
+    obfs:!!$('#fobfs').value,obfs_password:keep.obfs_password||'',cc:$('#fcc').value};
+  try{await api('inbound',{method:'POST',body:b});$('#dlg').close();toast('已保存并生效');load()}catch(x){toast(x.message,1)}}
+async function delIn(id){if(!confirm('确定删除这个节点？'))return;try{await api('inbound?id='+id,{method:'DELETE'});toast('已删除');load()}catch(x){toast(x.message,1)}}
+async function toggleIn(id){try{await api('toggle?id='+id,{method:'POST'});load()}catch(x){toast(x.message,1)}}
+async function resetSub(){if(!confirm('重置后旧订阅链接立即失效，继续？'))return;await api('resetsub',{method:'POST'});toast('已重置');load()}
+async function exportAll(){const j=await api('export');$('#exp').classList.remove('hide');
+  $('#exLinks').value=S.inbounds.filter(i=>i.enabled).map(i=>i.link).join('\n');$('#exClash').value=j.clash;$('#exSb').value=j.singbox}
+async function saveCert(){try{const j=await api('cert',{method:'POST',body:{mode:$('#cm').value,identifier:$('#cid').value,challenge:$('#cch').value,cftoken:$('#ccf').value,email:$('#cem').value}});toast(j.msg);setTimeout(load,1500)}catch(x){toast(x.message,1)}}
+async function saveSet(){try{await api('settings',{method:'POST',body:{host:$('#shost').value,password:$('#spw').value,ghproxy:$('#sgh').value}});toast('已保存');load()}catch(x){toast(x.message,1)}}
+async function saveAdmin(){try{await api('admin',{method:'POST',body:{user:$('#au').value,pass:$('#ap').value}});toast('已修改，请重新登录');setTimeout(()=>show(false),800)}catch(x){toast(x.message,1)}}
+async function act(a,msg,btn){if(btn){btn.disabled=true;btn.textContent='处理中...'}
+  try{const j=await api(a,{method:'POST'});toast(j.msg||msg||'完成')}catch(x){toast(x.message,1)}
+  if(btn){btn.disabled=false;btn.textContent='更新到最新版'}load()}
+load();setInterval(()=>{if(!$('#app').classList.contains('hide')&&!$('#dlg').open)load()},15000);
+</script>
+</body>
+</html>
